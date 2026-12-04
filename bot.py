@@ -3,7 +3,9 @@ import json
 import math
 import random
 import re
+import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +29,9 @@ MY_PROJECT = "TitanX Testnet"
 BASE_URL   = "https://testnet-api.titanx.cc"
 REF_CODE   = "C9009B05E7"
 
+FAUCET_FLOOR    = 2000.0
+FAUCET_COOLDOWN = 3600
+
 HEADERS_BASE = {
     "accept": "*/*",
     "accept-encoding": "identity",
@@ -47,20 +52,153 @@ HEADERS_BASE = {
 }
 
 
+LIVE_ROWS = {}
+LIVE_ORDER = []
+LIVE_DRAWN = 0
+LIVE_LOCK = threading.Lock()
+
+
+def live_tty():
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+def live_paint_locked():
+    global LIVE_DRAWN
+    rows = [LIVE_ROWS[key] for key in LIVE_ORDER if key in LIVE_ROWS]
+    out = []
+    if LIVE_DRAWN:
+        out.append(f"\x1b[{LIVE_DRAWN}A")
+    for text in rows:
+        out.append("\x1b[2K" + text + "\n")
+    spare = LIVE_DRAWN - len(rows)
+    if spare > 0:
+        out.append("\x1b[2K\n" * spare)
+        out.append(f"\x1b[{spare}A")
+    if out:
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+    LIVE_DRAWN = len(rows)
+
+
+def live_clear_locked():
+    global LIVE_DRAWN
+    if LIVE_DRAWN:
+        sys.stdout.write(f"\x1b[{LIVE_DRAWN}A")
+        sys.stdout.write("\x1b[2K\n" * LIVE_DRAWN)
+        sys.stdout.write(f"\x1b[{LIVE_DRAWN}A")
+        sys.stdout.flush()
+    LIVE_DRAWN = 0
+    LIVE_ROWS.clear()
+    LIVE_ORDER.clear()
+
+
+def close_live():
+    with LIVE_LOCK:
+        live_clear_locked()
+
+
+def announce_stopped():
+    close_live()
+    with LIVE_LOCK:
+        sys.stdout.write(f"\n{RED}{BOLD}Script stopped by user.{RESET}\n")
+        sys.stdout.flush()
+
+
+def live_for(lane, msg):
+    key = lane or ""
+    row = f"{YELLOW}{BOLD}{msg}{RESET}"
+    with LIVE_LOCK:
+        if LIVE_ROWS.get(key) == row:
+            return
+        if key not in LIVE_ROWS:
+            LIVE_ORDER.append(key)
+        LIVE_ROWS[key] = row
+        if live_tty():
+            live_paint_locked()
+        else:
+            sys.stdout.write(row + "\n")
+            sys.stdout.flush()
+
+
+def live_warn(lane, msg):
+    live_for(lane, msg)
+
+
+def emit_line(paint, msg):
+    with LIVE_LOCK:
+        live_clear_locked()
+        sys.stdout.write(f"{paint}{BOLD}{msg}{RESET}\n")
+        sys.stdout.flush()
+
+
 def log_green(msg):
-    print(f"{GREEN}{BOLD}{msg}{RESET}", flush=True)
+    emit_line(GREEN, msg)
 
 
 def log_yellow(msg):
-    print(f"{YELLOW}{BOLD}{msg}{RESET}", flush=True)
+    emit_line(YELLOW, msg)
 
 
 def log_red(msg):
-    print(f"{RED}{BOLD}{msg}{RESET}", flush=True)
+    emit_line(RED, msg)
+
+
+STOP_EVENT = threading.Event()
+SLEEP_SECONDS = 20
+
+
+def install_interrupt_handler():
+    def handler(signum, frame):
+        STOP_EVENT.set()
+    try:
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+    except Exception:
+        pass
+
+
+def interruptible_sleep(seconds):
+    deadline = time.monotonic() + seconds
+    while not STOP_EVENT.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.25, remaining))
+    return True
+
+
+def wait_flat(seconds):
+    return interruptible_sleep(seconds)
+
+
+def countdown(seconds, label):
+    total = max(0, int(seconds))
+    if not live_tty():
+        with LIVE_LOCK:
+            live_clear_locked()
+            sys.stdout.write(f"{YELLOW}{BOLD}{label} {total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}{RESET}\n")
+            sys.stdout.flush()
+        interruptible_sleep(total)
+        return
+    remaining = total
+    while remaining > 0 and not STOP_EVENT.is_set():
+        frame = f"{YELLOW}{BOLD}{label} {remaining // 3600:02d}:{(remaining % 3600) // 60:02d}:{remaining % 60:02d}{RESET}"
+        with LIVE_LOCK:
+            live_clear_locked()
+            sys.stdout.write("\x1b[2K\r" + frame)
+            sys.stdout.flush()
+        interruptible_sleep(1)
+        remaining -= 1
+    with LIVE_LOCK:
+        sys.stdout.write("\x1b[2K\r")
+        sys.stdout.flush()
 
 
 def pnl_figure(amount):
-    return f"{pnl_color(amount)}{amount:+.2f} USDCX{RESET}{YELLOW}{BOLD}"
+    return f"{pnl_color(amount)}{BOLD}{amount:+.2f} USDCX{RESET}{YELLOW}{BOLD}"
 
 
 def clean_text(value, fallback):
@@ -73,14 +211,6 @@ def clean_text(value, fallback):
 
 def pnl_color(value):
     return GREEN if value >= 0 else RED
-
-
-def clean_message(value, fallback, limit=240):
-    text = "".join(ch for ch in str(value) if ch >= " ")
-    text = " ".join(text.split())
-    if len(text) > limit:
-        text = text[: limit - 3].rstrip() + "..."
-    return text if text else fallback
 
 
 def mask_proxy(proxy_url):
@@ -107,7 +237,7 @@ def load_config():
         with open(ROOT / "config.json") as handle:
             return json.load(handle)
     except Exception:
-        return {}
+        return {"settings": {"sleep_seconds": 20}}
 
 
 def load_private_key():
@@ -167,6 +297,45 @@ def decimal(value):
     return f"{sign}{whole}.{frac}"
 
 
+FAILURE_SENTENCES = {
+    "session_too_long": "the session lifetime was above the allowed ceiling",
+    "session_cap_too_high": "the session notional cap was above the allowed ceiling",
+    "bad_version": "the request protocol version was outdated",
+    "rate_limited": "the server asked us to slow down",
+    "token_reused": "the challenge token had already been used",
+    "bad_challenge": "the challenge token was not accepted",
+    "wrong_deployment": "the deployment identifier was not the expected one",
+    "party_unbound": "no party was bound to this wallet",
+    "invalid_leverage": "the leverage value was outside the allowed band",
+    "leverage_not_flat": "leverage cannot change while a position is open",
+    "price_out_of_band": "the price sat outside the allowed band",
+    "no_position": "no open position was found to close",
+    "position_cap": "the position size was above the allowed cap",
+    "position_cap_exceeded": "the position size was above the allowed cap",
+    "notional_cap": "the order notional was above the allowed cap",
+    "notional_cap_exceeded": "the order notional was above the allowed cap",
+    "engine_session_rejected": "the engine refused the trading session",
+    "challenge_unavailable": "the exchange answered the auth challenge without a payload",
+}
+
+
+def failure_sentence(error):
+    detail = error.detail().lower()
+    for key in FAILURE_SENTENCES:
+        if key in detail:
+            return FAILURE_SENTENCES[key]
+    return "the exchange refused this request"
+
+
+CLOCK_LIMIT_MS = 172800000
+CLOCK_DEADBAND_MS = 5000
+CLOCK_SKEW_MS = 0
+
+
+def now_ms():
+    return int(time.time() * 1000) + CLOCK_SKEW_MS
+
+
 def size_str(value):
     text = f"{float(value):.8f}".rstrip("0")
     return text[:-1] if text.endswith(".") else text
@@ -191,19 +360,30 @@ def body_hash(body):
 
 
 class TitanError(Exception):
-    def __init__(self, status, code, payload=None, message="", request_id=""):
+    def __init__(self, status, code, payload=None, message="", request_id="", retry_after=0):
         super().__init__(f"HTTP {status} {code}".strip())
         self.status = status
         self.code = code
         self.payload = payload
         self.message = message
         self.request_id = request_id
+        self.retry_after = retry_after
 
     def detail(self):
         code = str(self.code or self.status)
+        reason = ""
+        if isinstance(self.payload, dict):
+            error = self.payload.get("error")
+            if isinstance(error, dict):
+                details = error.get("details")
+                if isinstance(details, dict):
+                    reason = str(details.get("reason") or "")
+        parts = [code]
+        if reason and reason != code:
+            parts.append(reason)
         if self.message:
-            return f"{code}: {self.message}"
-        return code
+            parts.append(self.message)
+        return ": ".join(parts)
 
 
 def parse_response(response):
@@ -225,13 +405,28 @@ def parse_response(response):
             if not message:
                 message = payload.get("message") or ""
             request_id = payload.get("requestId") or ""
-        raise TitanError(response.status_code, str(code), payload, str(message), str(request_id))
+        retry_after = 0
+        if isinstance(payload, dict):
+            raw_body_retry = payload.get("retryAfterSeconds")
+            if raw_body_retry is None and isinstance(payload.get("error"), dict):
+                raw_body_retry = payload["error"].get("retryAfterSeconds")
+            if raw_body_retry is not None:
+                try:
+                    retry_after = int(float(raw_body_retry))
+                except (TypeError, ValueError):
+                    retry_after = 0
+        if not retry_after:
+            raw_retry = response.headers.get("Retry-After") if response.headers else None
+            if raw_retry is not None and str(raw_retry).strip().isdigit():
+                retry_after = int(str(raw_retry).strip())
+        raise TitanError(response.status_code, str(code), payload, str(message), str(request_id), retry_after)
     return payload if payload is not None else {}
 
 
 def unsigned_call(method, path, body=None, query="", proxy=None, timeout=30):
     text = json.dumps(body, separators=(",", ":")) if body is not None else None
     proxies = {"http": proxy, "https": proxy} if proxy else None
+    started_ms = int(time.time() * 1000)
     response = requests.request(
         method,
         f"{BASE_URL}{path}{query}",
@@ -241,7 +436,27 @@ def unsigned_call(method, path, body=None, query="", proxy=None, timeout=30):
         timeout=timeout,
         impersonate="firefox135",
     )
+    ended_ms = int(time.time() * 1000)
+    clock_sample(response, started_ms, ended_ms)
     return parse_response(response)
+
+
+def clock_sample(response, started_ms, ended_ms):
+    global CLOCK_SKEW_MS
+    try:
+        header = response.headers.get("date")
+    except Exception:
+        return
+    if not header:
+        return
+    try:
+        server_ms = int(datetime.strptime(header, "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except Exception:
+        return
+    offset = server_ms - (started_ms + ended_ms) // 2
+    if abs(offset) > CLOCK_LIMIT_MS:
+        return
+    CLOCK_SKEW_MS = 0 if abs(offset) < CLOCK_DEADBAND_MS else int(offset)
 
 
 class Session:
@@ -250,15 +465,19 @@ class Session:
         self.key = signer_key
         self.proxy = proxy
         self.nonces = {}
+        self.cooldowns = {}
+        self.lock = threading.RLock()
+        self.faucet_lock = threading.Lock()
 
     def nonce(self, lane):
-        value = max(self.nonces.get(lane, 0) + 1, int(time.time() * 1000))
-        self.nonces[lane] = value
-        return value
+        with self.lock:
+            value = max(self.nonces.get(lane, 0) + 1, now_ms())
+            self.nonces[lane] = value
+            return value
 
     def request_headers(self, method, path, query, body):
         nonce = self.nonce("request")
-        ts = iso_ts(int(time.time() * 1000))
+        ts = iso_ts(now_ms())
         message = "\n".join([
             "Daml-Perp-Request v=2",
             "aud: rest",
@@ -285,6 +504,7 @@ class Session:
         headers = dict(HEADERS_BASE)
         headers.update(self.request_headers(method, path, query, text))
         proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
+        started_ms = int(time.time() * 1000)
         response = requests.request(
             method,
             f"{BASE_URL}{path}{query}",
@@ -294,6 +514,8 @@ class Session:
             timeout=timeout,
             impersonate="firefox135",
         )
+        ended_ms = int(time.time() * 1000)
+        clock_sample(response, started_ms, ended_ms)
         return parse_response(response)
 
 
@@ -303,6 +525,7 @@ def signed_call(session, method, path, canon, payload, query=""):
     headers.update(session.request_headers(method, path, query, body))
     headers["X-Session-Sig"] = session.key.sign(canon.encode()).hex()
     proxies = {"http": session.proxy, "https": session.proxy} if session.proxy else None
+    started_ms = int(time.time() * 1000)
     response = requests.request(
         method,
         f"{BASE_URL}{path}{query}",
@@ -312,34 +535,75 @@ def signed_call(session, method, path, canon, payload, query=""):
         timeout=30,
         impersonate="firefox135",
     )
+    ended_ms = int(time.time() * 1000)
+    clock_sample(response, started_ms, ended_ms)
     return parse_response(response)
+
+
+def fetch_challenge(proxy):
+    attempts = 0
+    while True:
+        try:
+            return unsigned_call("GET", "/v1/auth/challenge", proxy=proxy)
+        except TitanError as error:
+            detail = error.detail().lower()
+            if "rate" not in detail or attempts >= 2:
+                raise
+            attempts += 1
+            time.sleep(error.retry_after or 20)
 
 
 def authorize(wallet_key, session_key, proxy):
     public_hex = session_key.public_key().public_bytes_raw().hex()
     account = Account.from_key(wallet_key)
-    expiry_ms = int(time.time() * 1000) + 10080 * 60 * 1000
-    message = "\n".join([
-        "Daml-Perp-Session-Auth v=2",
-        kv("scheme", "evm"),
-        kv("credential", account.address.lower()),
-        kv("sessionPubKey", public_hex),
-        kv("expiry", iso_ts(expiry_ms)),
-        kv("maxNotional", decimal(1000000)),
-        kv("userNonce", str(int(time.time() * 1000) * 1000000)),
-        kv("label", ""),
-    ])
-    signature = Account.sign_message(
-        encode_defunct(text=message), private_key=wallet_key
-    ).signature.hex()
-    if signature.startswith("0x"):
-        signature = signature[2:]
-    return unsigned_call(
-        "POST",
-        "/v1/auth/session",
-        {"scheme": "evm", "message": message, "signature": signature},
-        proxy=proxy,
-    )
+    caps = [1000000, 100000, 10000]
+    last = None
+    for cap in caps:
+        challenge = fetch_challenge(proxy)
+        challenge_value = str(challenge.get("challenge") or "")
+        deployment_value = str(challenge.get("deployment") or "")
+        if not challenge_value or not deployment_value:
+            raise TitanError(0, "challenge_unavailable", challenge, "the server answered the auth challenge without a usable payload", "", 5)
+        expiry_ms = now_ms() + 604800000 - 600000
+        message = "\n".join([
+            "Daml-Perp-Session-Auth v=3",
+            kv("scheme", "evm"),
+            kv("credential", account.address.lower()),
+            kv("sessionPubKey", public_hex),
+            kv("expiry", iso_ts(expiry_ms)),
+            kv("maxNotional", decimal(cap)),
+            kv("userNonce", str(now_ms() * 1000000)),
+            kv("label", ""),
+            kv("scope", "full"),
+            kv("deployment", deployment_value),
+            kv("challenge", challenge_value),
+        ])
+        signature = Account.sign_message(
+            encode_defunct(text=message), private_key=wallet_key
+        ).signature.hex()
+        if signature.startswith("0x"):
+            signature = signature[2:]
+        try:
+            return unsigned_call(
+                "POST",
+                "/v1/auth/session",
+                {
+                    "v": 3,
+                    "scheme": "evm",
+                    "message": message,
+                    "signature": signature,
+                },
+                proxy=proxy,
+            )
+        except TitanError as error:
+            last = error
+            detail = error.detail().lower()
+            if "cap" not in detail and "rate" not in detail:
+                raise
+            time.sleep(error.retry_after or 20)
+            if "cap" not in detail:
+                raise
+    raise last
 
 
 def fetch_markets(proxy):
@@ -354,19 +618,30 @@ def fetch_balance(session):
     return session.call("GET", "/v1/me/balance")
 
 
+def account_party(session):
+    try:
+        data = fetch_balance(session)
+    except TitanError as error:
+        if str(error.code) in ("party_unbound", "unauthorized", "forbidden"):
+            return None
+        raise
+    return data.get("userParty")
+
+
 def fetch_positions(session):
-    data = session.call("GET", "/v1/me/positions", query="?status=open&limit=50")
+    data = session.call("GET", "/v1/me/positions", query="?limit=50")
     return data.get("items") or []
 
 
 def set_leverage(session, market, leverage):
     nonce = session.nonce("leverage")
-    ts = iso_ts(int(time.time() * 1000))
+    ts = iso_ts(now_ms())
     canon = "\n".join([
-        "Daml-Perp-Leverage v=1",
+        "Daml-Perp-Leverage v=2",
         kv("sessionId", session.session_id),
         kv("market", market),
         kv("leverage", leverage),
+        kv("ifFlat", "false"),
         kv("nonce", str(nonce)),
         kv("ts", ts),
     ])
@@ -375,7 +650,7 @@ def set_leverage(session, market, leverage):
         "PUT",
         f"/v1/me/leverage/{market}",
         canon,
-        {"market": market, "leverage": leverage, "nonce": nonce, "ts": ts},
+        {"v": 2, "ifFlat": False, "market": market, "leverage": leverage, "nonce": nonce, "ts": ts},
     )
 
 
@@ -409,13 +684,13 @@ def grid_trigger(level, price, mark, guard, want_above):
     return round(math.floor(target / step) * step, 10)
 
 
-def place_order(session, market, side, size, price, tif, reduce_only, take_profit, stop_loss):
+def place_order(session, market, side, size, price, tif, reduce_only, take_profit, stop_loss, leverage=None):
     nonce = session.nonce("order")
-    ts = iso_ts(int(time.time() * 1000))
+    ts = iso_ts(now_ms())
     tp_trigger = (take_profit or {}).get("trigger") or 0
     sl_trigger = (stop_loss or {}).get("trigger") or 0
     canon = "\n".join([
-        "Daml-Perp-Order v=1",
+        "Daml-Perp-Order v=3",
         kv("sessionId", session.session_id),
         kv("market", market),
         kv("side", side),
@@ -423,7 +698,9 @@ def place_order(session, market, side, size, price, tif, reduce_only, take_profi
         kv("size", decimal(size)),
         kv("price", decimal(price)),
         kv("tif", tif),
+        kv("asMarket", "false"),
         kv("reduceOnly", "true" if reduce_only else "false"),
+        kv("leverage", "" if leverage is None else str(leverage)),
         kv("tpTrigger", decimal(tp_trigger)),
         kv("tpLimit", decimal(0)),
         kv("tpSize", decimal(0)),
@@ -435,6 +712,7 @@ def place_order(session, market, side, size, price, tif, reduce_only, take_profi
         kv("ts", ts),
     ])
     payload = {
+        "v": 3,
         "market": market,
         "side": side,
         "type": "limit",
@@ -444,6 +722,8 @@ def place_order(session, market, side, size, price, tif, reduce_only, take_profi
     }
     if reduce_only:
         payload["reduceOnly"] = True
+    if leverage is not None:
+        payload["leverage"] = leverage
     if take_profit:
         payload["tp"] = {"trigger": size_str(tp_trigger)}
     if stop_loss:
@@ -458,20 +738,68 @@ def fetch_sizing(session, market, price):
 
 
 def claim_faucet(session):
-    try:
-        result = session.call("POST", "/v1/me/faucet", body={})
-    except TitanError as error:
-        code = str(error.code)
-        if code in ("conflict", "already_funded", "alreadyFunded") or error.status == 409:
-            log_yellow("Faucet was already claimed for this wallet")
+    with session.faucet_lock:
+        until = session.cooldowns.get("faucet", 0)
+        if time.time() < until:
+            return
+        try:
+            result = session.call("POST", "/v1/me/faucet", body={})
+        except TitanError as error:
+            code = str(error.code)
+            wait = int(error.retry_after or 0) or FAUCET_COOLDOWN
+            if code == "rate_limited" or error.status == 429:
+                session.cooldowns["faucet"] = time.time() + wait
+                log_yellow("Faucet is on cooldown, the claim waits for the next window")
+            elif code in ("conflict", "already_funded", "alreadyFunded") or error.status == 409:
+                session.cooldowns["faucet"] = time.time() + wait
+                log_yellow("Faucet was already claimed for this wallet")
+            else:
+                session.cooldowns["faucet"] = time.time() + FAUCET_COOLDOWN
+                log_yellow("Faucet is not open for this wallet yet")
+            return
+        session.cooldowns["faucet"] = time.time() + FAUCET_COOLDOWN
+        amount = result.get("amount") or result.get("credited") or result.get("credit")
+        if amount:
+            log_green(f"Faucet credited {clean_text(amount, 0)} USDCX")
         else:
-            log_yellow("Faucet is not open for this wallet yet")
+            log_green("Faucet claim accepted, deposit queued")
+
+
+def reclaim_faucet(session):
+    if time.time() < session.cooldowns.get("faucet", 0):
         return
-    amount = result.get("amount") or result.get("credited") or result.get("credit")
-    if amount:
-        log_green(f"Faucet credited {clean_text(amount, 0)} USDCX")
-    else:
-        log_green("Faucet claim accepted, deposit queued")
+    try:
+        balance = fetch_balance(session)
+    except TitanError:
+        return
+    value = float(balance.get("balance") or balance.get("available") or 0)
+    if value >= FAUCET_FLOOR:
+        return
+    log_yellow(f"Balance {clean_text(f'{value:.2f}', 0)} USDCX is below the faucet floor, the top up is requested")
+    claim_faucet(session)
+
+
+def ts_millis(stamp):
+    text = str(stamp or "").replace("Z", "")
+    if not text:
+        return 0
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            moment = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+            return int(moment.timestamp() * 1000)
+        except ValueError:
+            continue
+    return 0
+
+
+def closed_realized(session, market, since):
+    data = session.call("GET", "/v1/me/fills", query=f"?limit=500&market={market}")
+    total = 0.0
+    for fill in data.get("items") or []:
+        if ts_millis(fill.get("ts")) < since:
+            continue
+        total += float(fill.get("realizedPnl") or 0) - float(fill.get("fee") or 0)
+    return total
 
 
 def position_name(position, fallback=""):
@@ -515,23 +843,7 @@ def resting_count(session, market):
         return 0
 
 
-def wait_flat(session, market):
-    width = 0
-    while True:
-        held = open_positions(session, market)
-        if not held:
-            if width:
-                print("\r" + " " * width + "\r", end="", flush=True)
-            return
-        live = float(held[0].get("unrealizedPnl") or 0)
-        name = clean_text(position_name(held[0], market), clean_text(market, "market"))
-        plain = f"Position {name} still open with {live:+.2f} USDCX unrealized"
-        width = max(width, len(plain))
-        print(f"\r{YELLOW}{BOLD}Position {name} still open with {pnl_figure(live)} unrealized{RESET}", end="", flush=True)
-        time.sleep(5)
-
-
-def await_close(session, market, width=0):
+def await_close(session, market):
     last = None
     held_seen = False
     blind = 0
@@ -542,11 +854,7 @@ def await_close(session, market, width=0):
             blind = 0
             last = held[0]
             live = float(last.get("unrealizedPnl") or 0)
-            plain = f"PnL {live:+.2f} USDCX on {market}"
-            width = max(width, len(plain))
-            frame = f"PnL {pnl_figure(live)} on {market}"
-            pad = " " * (width - len(plain))
-            print(f"\r{YELLOW}{BOLD}{frame}{RESET}{pad}", end="", flush=True)
+            live_for(market, f"PnL {pnl_figure(live)} on {clean_text(market, 'market')}, the position is still open")
         elif held_seen:
             break
         elif resting_count(session, market):
@@ -555,18 +863,16 @@ def await_close(session, market, width=0):
             break
         else:
             blind += 1
-        time.sleep(5)
-    print("\r" + " " * width + "\r", end="", flush=True)
+        if wait_flat(5):
+            break
     return last
 
 
-def run_market(session, market, info, config, pnl):
+def run_market(session, market, info, config, state, since):
     max_lev = int(info.get("maxLeverage") or 1)
     sz_dec = int(info.get("szDecimals") or 0)
     min_notional = float(info.get("minNotional") or 0)
     position_cap = float(info.get("maxPositionNotional") or 0)
-
-    wait_flat(session, market)
 
     balance = fetch_balance(session)
     before = float(balance.get("balance") or balance.get("available") or 0)
@@ -585,15 +891,19 @@ def run_market(session, market, info, config, pnl):
     entry = None
     attempt = 0
     while entry is None:
+        if STOP_EVENT.is_set():
+            raise KeyboardInterrupt
         attempt += 1
         mark = fetch_mark(session, market)
         reference = float((mark or {}).get("markPrice") or 0)
         if reference <= 0:
-            log_red(f"No mark price for {clean_text(market, 'market')}, retrying the entry")
+            live_warn(market, f"No mark price for {clean_text(market, 'market')}, retrying the entry")
+            wait_flat(SLEEP_SECONDS)
             continue
         cap_price = slip_price(reference, side, 0.0002, sz_dec)
         if not cap_price:
-            log_red(f"No slippage price for {clean_text(market, 'market')}, retrying the entry")
+            live_warn(market, f"No slippage price for {clean_text(market, 'market')}, retrying the entry")
+            wait_flat(SLEEP_SECONDS)
             continue
 
         try:
@@ -609,7 +919,8 @@ def run_market(session, market, info, config, pnl):
             size = cap_size if cap_size > 0 else (before * max_lev) / cap_price
         size = math.floor(size * (10 ** sz_dec)) / (10 ** sz_dec)
         if size <= 0 or size * reference < min_notional:
-            log_yellow(f"Balance is below the smallest order size on {clean_text(market, 'market')}, retrying the entry")
+            live_warn(market, f"Balance is below the smallest order size on {clean_text(market, 'market')}, retrying the entry")
+            wait_flat(SLEEP_SECONDS)
             continue
 
         take_profit = None
@@ -627,19 +938,21 @@ def run_market(session, market, info, config, pnl):
             stop_loss = {"trigger": size_str(level)} if level else None
 
         try:
-            order = place_order(session, market, side, size, cap_price, "ioc", False, take_profit, stop_loss)
+            order = place_order(session, market, side, size, cap_price, "ioc", False, take_profit, stop_loss, leverage=max_lev)
         except TitanError as error:
             if error.status in (401, 403):
                 raise error
-            log_yellow(f"Entry on {clean_text(market, 'market')} was refused, retrying with room to spare")
+            live_warn(market, f"Entry on {clean_text(market, 'market')} was refused, retrying with room to spare")
+            wait_flat(SLEEP_SECONDS)
             continue
         if order.get("ok") and order.get("fills") and not order.get("resting"):
             entry = order
             break
         if attempt % 3 == 0:
-            log_red(f"Entry on {clean_text(market, 'market')} did not fill after three tries, opening a fresh entry")
+            live_warn(market, f"Entry on {clean_text(market, 'market')} did not fill after three tries, opening a fresh entry")
         else:
-            log_yellow(f"Entry on {clean_text(market, 'market')} did not fill, retrying at a fresh price")
+            live_warn(market, f"Entry on {clean_text(market, 'market')} did not fill, retrying at a fresh price")
+        wait_flat(SLEEP_SECONDS)
 
     fill = 0.0
     for field in ("avgPrice", "avgFillPrice", "fillPrice", "price"):
@@ -656,11 +969,14 @@ def run_market(session, market, info, config, pnl):
     log_yellow(f"Take profit at {clean_text(tp_text, 0)} and stop loss at {clean_text(sl_text, 0)}, both resting on the exchange")
 
     last = await_close(session, market)
+    if STOP_EVENT.is_set():
+        return False
 
-    balance = fetch_balance(session)
-    after = float(balance.get("balance") or balance.get("available") or 0)
-    realized = after - before
-    pnl["total"] += realized
+    total_closed = closed_realized(session, market, since)
+    realized = total_closed - float(state["seen"].get(market) or 0)
+    state["seen"][market] = total_closed
+    with state["lock"]:
+        state["pnl"]["total"] += realized
     exit_price = size_str(last.get("markPrice")) if last else size_str(reference)
     log_yellow(f"Closed {clean_text(market, 'market')} at exit price {clean_text(exit_price, 0)} with realized {pnl_figure(realized)}")
     return True
@@ -679,6 +995,10 @@ def run_account(wallet_key, proxy, config):
     if proxy:
         log_yellow(f"Proxy {mask_proxy(proxy)}")
 
+    if not account_party(session):
+        log_yellow("No Canton party is bound to this wallet yet, the account needs onboarding before any trade")
+        return
+
     markets = fetch_markets(proxy)
     listing = markets.get("markets") or markets.get("items") or []
     meta = {m.get("market"): m for m in listing if m.get("market")}
@@ -688,35 +1008,71 @@ def run_account(wallet_key, proxy, config):
         return
 
     claim_faucet(session)
-    pnl = {"total": 0.0}
-    reopens = 0
-    while True:
-        market = random.choice(wanted)
+    limit = int(config.get("max_pairs") or len(wanted))
+    selected = wanted[:limit] if limit > 0 else wanted
+    log_yellow(f"Entry opens on {clean_text(len(selected), 0)} pairs at the same time")
+    state = {
+        "session": session,
+        "seen": {},
+        "pnl": {"total": 0.0},
+        "reopens": 0,
+        "stop": False,
+        "lock": threading.Lock(),
+        "print_lock": threading.Lock(),
+    }
+    since = now_ms()
+    workers = []
+    for market in selected:
+        worker = threading.Thread(target=run_pair, args=(market, meta[market], config, state, wallet_key, proxy, since), daemon=True)
+        worker.start()
+        workers.append(worker)
+    for worker in workers:
+        while worker.is_alive():
+            if STOP_EVENT.is_set():
+                return
+            worker.join(timeout=0.5)
+
+
+def run_pair(market, info, config, state, wallet_key, proxy, since):
+    while not state["stop"]:
+        if STOP_EVENT.is_set():
+            return
+        session = state["session"]
+        reclaim_faucet(session)
         try:
-            closed = run_market(session, market, meta[market], config, pnl)
+            closed = run_market(session, market, info, config, state, since)
+        except KeyboardInterrupt:
+            return
         except TitanError as error:
             if error.status in (401, 403) and str(error.code) in ("unauthorized", "engine_session_rejected", "authentication_required"):
-                session_key = Ed25519PrivateKey.generate()
-                auth = authorize(wallet_key, session_key, proxy) if reopens < 3 else {}
-                session_id = auth.get("sessionId")
-                if not session_id:
-                    log_yellow("No trading account is open for this wallet yet, the entry waits")
+                if not reopen_session(state, wallet_key, proxy):
                     return
-                session = Session(session_id, session_key, proxy)
-                reopens += 1
-                log_yellow("The trading session expired, signing in again")
                 continue
-            reason = clean_message(error.detail(), "unknown error")
-            trace = f" request {clean_message(error.request_id, '')}" if error.request_id else ""
-            log_red(f"Exchange refused the request: {reason}{trace}")
+            log_red(f"Exchange refused the request because {failure_sentence(error)}")
             continue
         if closed:
-            reopens = 0
-            log_yellow(f"Total realized {pnl_figure(pnl['total'])}")
-            show_banner(MY_PROJECT)
+            with state["print_lock"]:
+                log_yellow(f"Total realized {pnl_figure(state['pnl']['total'])}")
+
+
+def reopen_session(state, wallet_key, proxy):
+    with state["lock"]:
+        session_key = Ed25519PrivateKey.generate()
+        auth = authorize(wallet_key, session_key, proxy) if state["reopens"] < 3 else {}
+        session_id = auth.get("sessionId")
+        if not session_id:
+            state["stop"] = True
+            log_yellow("No trading account is open for this wallet yet, the entry waits")
+            return False
+        state["session"] = Session(session_id, session_key, proxy)
+        state["reopens"] += 1
+        log_yellow("The trading session expired, signing in again")
+        return True
 
 
 def main():
+    global SLEEP_SECONDS
+    install_interrupt_handler()
     show_banner(MY_PROJECT)
     config = load_config()
     wallet_key = load_private_key()
@@ -724,12 +1080,32 @@ def main():
     if not wallet_key:
         log_red("File .env has no PRIVATEKEY entry, the bot stops here")
         return
-    run_account(wallet_key, proxy_url, config)
+    SLEEP_SECONDS = int((config.get("settings") or {}).get("sleep_seconds") or 20)
+    cycle = 0
+    while not STOP_EVENT.is_set():
+        cycle += 1
+        log_yellow(f"Starting automation cycle number {clean_text(cycle, 1)}")
+        try:
+            run_account(wallet_key, proxy_url, config)
+        except KeyboardInterrupt:
+            break
+        except TitanError as error:
+            log_red(f"Account run failed because {failure_sentence(error)}")
+        except Exception as error:
+            log_red(f"Account run failed with {clean_text(type(error).__name__, 'error')}")
+        if STOP_EVENT.is_set():
+            break
+        log_green("This wallet was processed and the run is complete")
+        countdown(SLEEP_SECONDS, "Next cycle starts in")
+        if not STOP_EVENT.is_set():
+            show_banner(MY_PROJECT)
+    announce_stopped()
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print(f"\n{RED}Script stopped by user.{RESET}")
+        announce_stopped()
         sys.exit(0)
+
